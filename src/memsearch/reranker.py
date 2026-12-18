@@ -77,6 +77,7 @@ class _OnnxCachedModel:
 
     session: Any  # onnxruntime.InferenceSession
     tokenizer: Any  # tokenizers.Tokenizer
+    encoder: Any  # callable((text, pair) tuple) -> Encoding
     input_names: set[str] = field(default_factory=set)
 
 
@@ -129,15 +130,14 @@ def _load_onnx_model(model_name: str) -> _OnnxCachedModel:
 
     tok_path = hf_hub_download(repo_id, "tokenizer.json")
     tokenizer = Tokenizer.from_file(tok_path)
-    tokenizer.enable_truncation(max_length=_MAX_RERANK_TOKENS)
-    tokenizer.no_padding()
+    encoder = _make_pair_encoder(tokenizer)
 
     import onnxruntime as ort
 
     session = ort.InferenceSession(model_path)
     input_names = {inp.name for inp in session.get_inputs()}
 
-    cached = _OnnxCachedModel(session=session, tokenizer=tokenizer, input_names=input_names)
+    cached = _OnnxCachedModel(session=session, tokenizer=tokenizer, encoder=encoder, input_names=input_names)
     logger.info("Loaded ONNX cross-encoder reranker: %s (%s)", model_name, onnx_file)
 
     with _onnx_cache_lock:
@@ -157,12 +157,36 @@ def _extract_scores(logits: np.ndarray) -> list[float]:
     return [1.0 / (1.0 + math.exp(-float(x))) for x in logits.flatten()]
 
 
+def _make_pair_encoder(tokenizer) -> Any:
+    """Return a callable mapping a ``(text, pair)`` tuple to an Encoding.
+
+    tokenizers 1.0.0 removed ``enable_truncation``/``no_padding`` (now settable
+    ``truncation``/``padding`` properties) and moved encoding to a compiled
+    snapshot built with ``Tokenizer.compile()`` — the snapshot's ``encode()``
+    takes the pair as a single tuple instead of two positional args. Both
+    0.x and 1.x installs are supported.
+    """
+    if hasattr(tokenizer, "enable_truncation"):
+        # tokenizers < 1.0
+        tokenizer.enable_truncation(max_length=_MAX_RERANK_TOKENS)
+        tokenizer.no_padding()
+        return lambda pair: tokenizer.encode(*pair)
+    # tokenizers >= 1.0
+    from tokenizers import Truncation
+
+    tokenizer.truncation = Truncation(max_length=_MAX_RERANK_TOKENS)
+    tokenizer.padding = None
+    # compile() snapshots the settings and is expensive, so build it once at
+    # load time; its encode() accepts a (text, pair) tuple directly.
+    return tokenizer.compile().encode
+
+
 def _rerank_onnx(query: str, results: list[dict[str, Any]], model_name: str, top_k: int) -> list[dict[str, Any]]:
     """Rerank using ONNX Runtime backend."""
     model = _load_onnx_model(model_name)
 
     pairs = [(query, r["content"]) for r in results]
-    encoded = [model.tokenizer.encode(*pair) for pair in pairs]
+    encoded = [model.encoder(pair) for pair in pairs]
 
     max_len = max(len(e.ids) for e in encoded)
     batch_size = len(encoded)
