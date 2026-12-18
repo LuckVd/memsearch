@@ -47,8 +47,7 @@ class OnnxEmbedding:
         tok_path, model_path = self._download_model_files(model, hf_hub_download, list_repo_files)
 
         self._tokenizer = Tokenizer.from_file(tok_path)
-        self._tokenizer.enable_padding(pad_id=1, pad_token="<pad>")
-        self._tokenizer.enable_truncation(max_length=8192)
+        self._encoder = self._prepare_tokenizer(self._tokenizer)
 
         self._session = ort.InferenceSession(model_path)
         self._output_names = [o.name for o in self._session.get_outputs()]
@@ -64,6 +63,30 @@ class OnnxEmbedding:
         probe = self._encode(["hello"])
         self._dimension = len(probe[0])
         self._batch_size = batch_size if batch_size > 0 else self._DEFAULT_BATCH_SIZE
+
+    @staticmethod
+    def _prepare_tokenizer(tokenizer):
+        """Configure padding/truncation and return the object to batch-encode with.
+
+        tokenizers 1.0.0 removed ``enable_padding``/``enable_truncation`` (now
+        settable ``padding``/``truncation`` properties with the same defaults:
+        batch-longest right padding, ``longest_first`` truncation) and moved
+        encoding to a compiled snapshot built with ``Tokenizer.compile()``.
+        Both 0.x and 1.x installs are supported.
+        """
+        if hasattr(tokenizer, "enable_padding"):
+            # tokenizers < 1.0
+            tokenizer.enable_padding(pad_id=1, pad_token="<pad>")
+            tokenizer.enable_truncation(max_length=8192)
+            return tokenizer
+        # tokenizers >= 1.0
+        from tokenizers import Padding, Truncation
+
+        tokenizer.padding = Padding(pad_id=1, pad_token="<pad>")
+        tokenizer.truncation = Truncation(max_length=8192)
+        # compile() snapshots the settings and is expensive (a few hundred ms
+        # for the bge-m3 tokenizer), so build the snapshot once here.
+        return tokenizer.compile()
 
     @staticmethod
     def _download_model_files(model, hf_hub_download, list_repo_files):
@@ -139,7 +162,7 @@ class OnnxEmbedding:
     def _encode(self, texts: list[str]) -> list[list[float]]:
         import numpy as np
 
-        encoded = self._tokenizer.encode_batch(texts)
+        encoded = self._encoder.encode_batch(texts)
         input_ids = np.array([e.ids for e in encoded], dtype=np.int64)
         attention_mask = np.array([e.attention_mask for e in encoded], dtype=np.int64)
         feed = {
